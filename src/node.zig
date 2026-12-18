@@ -897,7 +897,18 @@ pub fn Node(comptime SM: type, comptime ST: type) type {
             if (self.role != .leader) return;
             if (resp.term > self.current_term) { try self.stepDown(resp.term); return; }
             const peer_idx = for (self.peer_ids, 0..) |p, i| { if (p == peer) break i; } else return;
-            if (peer_idx >= self.next_index.len) return;
+            // Membership-shrink guard: after a removal commits, `rebuildPeerTracking`
+            // shrinks peer_ids/next_index/match_index in lockstep, but an ack queued
+            // BEFORE the shrink can arrive with a peer id that now maps to a stale
+            // index. The prior `peer_idx >= next_index.len` check was insufficient
+            // because all three arrays resize together; a stale id could resolve to
+            // a valid-looking index into a different (removed) peer and panic on
+            // `next_index[peer_idx]`. Bounds-check against every parallel array, and
+            // drop responses from a peer no longer in the active/joint config.
+            if (peer_idx >= self.next_index.len or peer_idx >= self.match_index.len) return;
+            const in_active = self.active_config.contains(peer);
+            const in_joint = if (self.joint_config) |jc| jc.contains(peer) else false;
+            if (!in_active and !in_joint) return;
 
             if (resp.success) {
                 if (resp.last_confirmed_index > self.match_index[peer_idx]) {
@@ -905,9 +916,16 @@ pub fn Node(comptime SM: type, comptime ST: type) type {
                     self.next_index[peer_idx] = self.match_index[peer_idx] + 1;
                 }
                 try self.advanceCommitIndex();
+                // `advanceCommitIndex` can commit a final config entry, which in turn
+                // calls `handleConfigEntry` → `rebuildPeerTracking` and shrinks the
+                // peer arrays. Re-resolve `peer_idx` against the possibly-shrunk arrays
+                // and drop this ack if the peer was just removed (membership-shrink
+                // re-entrancy — the stale index would otherwise panic below).
+                const new_idx = for (self.peer_ids, 0..) |p, i| { if (p == peer) break i; } else return;
+                if (new_idx >= self.next_index.len or new_idx >= self.match_index.len) return;
                 // Pipelining: immediately send any remaining pending entries
                 // to this follower instead of waiting for the next heartbeat.
-                if (self.next_index[peer_idx] <= self.log.lastIndex()) {
+                if (self.next_index[new_idx] <= self.log.lastIndex()) {
                     try self.broadcastAppendEntries(0);
                 }
                 // Track heartbeat responses for ReadIndex quorum confirmation (§8).
